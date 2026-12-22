@@ -412,14 +412,15 @@ resource_found:
  * ccio_free_range - Free pages from the ioc's resource map.
  * @ioc: The I/O Controller.
  * @iova: The I/O Virtual Address.
- * @pages_mapped: The requested number of pages to be freed from the
+ * @size: The requested number of bytes to be freed from the
  * I/O Pdir.
  *
  * This function frees the resources allocated for the iova.
  */
 static void
-ccio_free_range(struct ioc *ioc, dma_addr_t iova, unsigned long pages_mapped)
+ccio_free_range(struct ioc *ioc, dma_addr_t iova, size_t size)
 {
+	unsigned long pages_mapped = size >> IOVP_SHIFT;
 	unsigned long iovp = CCIO_IOVP(iova);
 	unsigned int res_idx = PDIR_INDEX(iovp) >> 3;
 
@@ -821,7 +822,7 @@ ccio_unmap_phys(struct device *dev, dma_addr_t iova, size_t size,
 #endif
 
 	ccio_mark_invalid(ioc, iova, size);
-	ccio_free_range(ioc, iova, (size >> IOVP_SHIFT));
+	ccio_free_range(ioc, iova, size);
 	spin_unlock_irqrestore(&ioc->res_lock, flags);
 }
 
@@ -945,7 +946,12 @@ ccio_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	** w/o this association, we wouldn't have coherent DMA!
 	** Access to the virtual address is what forces a two pass algorithm.
 	*/
-	coalesced = iommu_coalesce_chunks(ioc, dev, sglist, nents, ccio_alloc_range);
+	coalesced = iommu_coalesce_chunks(ioc, dev, sglist, nents,
+					  ccio_alloc_range, ccio_free_range);
+	if (coalesced < 0) {
+		spin_unlock_irqrestore(&ioc->res_lock, flags);
+		return coalesced;
+	}
 
 	/*
 	** Program the I/O Pdir

@@ -1014,7 +1014,11 @@ sba_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	** w/o this association, we wouldn't have coherent DMA!
 	** Access to the virtual address is what forces a two pass algorithm.
 	*/
-	iommu_coalesce_chunks(ioc, dev, sglist, nents, sba_alloc_range);
+	if (iommu_coalesce_chunks(ioc, dev, sglist, nents, sba_alloc_range,
+				  sba_free_range) < 0) {
+		spin_unlock_irqrestore(&ioc->res_lock, flags);
+		return -ENOMEM;
+	}
 
 	/*
 	** Program the I/O Pdir
