@@ -486,6 +486,21 @@ sba_free_range(struct ioc *ioc, dma_addr_t iova, size_t size)
 }
 
 
+#if DELAYED_RESOURCE_CNT > 0
+/* Free the ranges whose release sba_unmap_phys() delayed. */
+static void
+sba_free_saved(struct ioc *ioc)
+{
+	while (ioc->saved_cnt) {
+		struct sba_dma_pair *d = &ioc->saved[--ioc->saved_cnt];
+
+		sba_free_range(ioc, d->iova, d->size);
+	}
+
+	READ_REG(ioc->ioc_hpa + IOC_PCOM);	/* flush purges */
+}
+#endif
+
 /**
  * sba_alloc_range - find free bits and mark them in IO PDIR resource bitmap
  * @ioc: IO MMU structure which owns the pdir we are interested in.
@@ -507,6 +522,12 @@ sba_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
 	pide = sba_search_bitmap(ioc, dev, pages_needed);
 	if (pide >= (ioc->res_size << 3)) {
 		pide = sba_search_bitmap(ioc, dev, pages_needed);
+#if DELAYED_RESOURCE_CNT > 0
+		if (pide >= (ioc->res_size << 3) && ioc->saved_cnt) {
+			sba_free_saved(ioc);
+			pide = sba_search_bitmap(ioc, dev, pages_needed);
+		}
+#endif
 		if (pide >= (ioc->res_size << 3))
 			return -1;
 	}
@@ -867,16 +888,8 @@ sba_unmap_phys(struct device *dev, dma_addr_t iova, size_t size,
 	d = &(ioc->saved[ioc->saved_cnt]);
 	d->iova = iova;
 	d->size = size;
-	if (++(ioc->saved_cnt) >= DELAYED_RESOURCE_CNT) {
-		int cnt = ioc->saved_cnt;
-		while (cnt--) {
-			sba_free_range(ioc, d->iova, d->size);
-			d--;
-		}
-		ioc->saved_cnt = 0;
-
-		READ_REG(ioc->ioc_hpa+IOC_PCOM);	/* flush purges */
-	}
+	if (++(ioc->saved_cnt) >= DELAYED_RESOURCE_CNT)
+		sba_free_saved(ioc);
 #else /* DELAYED_RESOURCE_CNT == 0 */
 	sba_free_range(ioc, iova, size);
 
