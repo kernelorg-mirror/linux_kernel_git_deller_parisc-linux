@@ -454,7 +454,7 @@ sba_search_bitmap(struct ioc *ioc, struct device *dev,
  * @size: number of bytes to create a mapping for
  *
  * Given a size, find consecutive unmarked and then mark those bits in the
- * resource bit map.
+ * resource bit map. Returns the pdir index, or -1 if there is no room.
  */
 static int
 sba_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
@@ -469,8 +469,7 @@ sba_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
 	if (pide >= (ioc->res_size << 3)) {
 		pide = sba_search_bitmap(ioc, dev, pages_needed);
 		if (pide >= (ioc->res_size << 3))
-			panic("%s: I/O MMU @ %p is out of mapping resources\n",
-			      __FILE__, ioc->ioc_hpa);
+			return -1;
 	}
 
 #ifdef ASSERT_PDIR_SANITY
@@ -726,12 +725,13 @@ static int sba_dma_supported( struct device *dev, u64 mask)
  * @addr:  driver buffer to map.
  * @size:  number of bytes to map in driver buffer.
  * @direction:  R/W or both.
+ * @attrs: attributes
  *
  * See Documentation/core-api/dma-api-howto.rst
  */
 static dma_addr_t
 sba_map_single(struct device *dev, phys_addr_t addr, size_t size,
-	       enum dma_data_direction direction)
+	       enum dma_data_direction direction, unsigned long attrs)
 {
 	struct ioc *ioc;
 	unsigned long flags; 
@@ -760,6 +760,13 @@ sba_map_single(struct device *dev, phys_addr_t addr, size_t size,
 	ioc->msingle_pages += size >> IOVP_SHIFT;
 #endif
 	pide = sba_alloc_range(ioc, dev, size);
+	if (pide < 0) {
+		spin_unlock_irqrestore(&ioc->res_lock, flags);
+		if (!(attrs & DMA_ATTR_NO_WARN))
+			dev_err_ratelimited(dev, "out of IOVA space for %zu bytes\n",
+					    size);
+		return DMA_MAPPING_ERROR;
+	}
 	iovp = (dma_addr_t) pide << IOVP_SHIFT;
 
 	DBG_RUN("%s() 0x%pa -> 0x%lx\n",
@@ -807,7 +814,7 @@ sba_map_phys(struct device *dev, phys_addr_t phys, size_t size,
 	if (unlikely(attrs & DMA_ATTR_MMIO))
 		return DMA_MAPPING_ERROR;
 
-	return sba_map_single(dev, phys, size, direction);
+	return sba_map_single(dev, phys, size, direction, attrs);
 }
 
 
@@ -917,7 +924,12 @@ static void *sba_alloc(struct device *hwdev, size_t size, dma_addr_t *dma_handle
 
 	if (ret) {
 		memset(ret, 0, size);
-		*dma_handle = sba_map_single(hwdev, virt_to_phys(ret), size, 0);
+		*dma_handle = sba_map_single(hwdev, virt_to_phys(ret), size, 0,
+					     attrs);
+		if (*dma_handle == DMA_MAPPING_ERROR) {
+			free_pages((unsigned long)ret, get_order(size));
+			return NULL;
+		}
 	}
 
 	return ret;
@@ -975,7 +987,7 @@ sba_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	   enum dma_data_direction direction, unsigned long attrs)
 {
 	struct ioc *ioc;
-	int filled = 0;
+	int coalesced, filled = 0;
 	unsigned long flags;
 
 	DBG_RUN_SG("%s() START %d entries\n", __func__, nents);
@@ -987,7 +999,10 @@ sba_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	/* Fast path single entry scatterlists. */
 	if (nents == 1) {
 		sg_dma_address(sglist) = sba_map_single(dev, sg_phys(sglist),
-						sglist->length, direction);
+						sglist->length, direction,
+						attrs);
+		if (sg_dma_address(sglist) == DMA_MAPPING_ERROR)
+			return -ENOMEM;
 		sg_dma_len(sglist)     = sglist->length;
 		return 1;
 	}
@@ -1014,10 +1029,14 @@ sba_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	** w/o this association, we wouldn't have coherent DMA!
 	** Access to the virtual address is what forces a two pass algorithm.
 	*/
-	if (iommu_coalesce_chunks(ioc, dev, sglist, nents, sba_alloc_range,
-				  sba_free_range) < 0) {
+	coalesced = iommu_coalesce_chunks(ioc, dev, sglist, nents,
+					  sba_alloc_range, sba_free_range);
+	if (coalesced < 0) {
 		spin_unlock_irqrestore(&ioc->res_lock, flags);
-		return -ENOMEM;
+		if (!(attrs & DMA_ATTR_NO_WARN))
+			dev_err_ratelimited(dev, "out of IOVA space for %d sg entries\n",
+					    nents);
+		return coalesced;
 	}
 
 	/*
