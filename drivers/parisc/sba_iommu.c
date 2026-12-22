@@ -448,6 +448,45 @@ sba_search_bitmap(struct ioc *ioc, struct device *dev,
 
 
 /**
+ * sba_free_range - unmark bits in IO PDIR resource bitmap
+ * @ioc: IO MMU structure which owns the pdir we are interested in.
+ * @iova: IO virtual address which was previously allocated.
+ * @size: number of bytes to create a mapping for
+ *
+ * clear bits in the ioc's resource map
+ */
+static void
+sba_free_range(struct ioc *ioc, dma_addr_t iova, size_t size)
+{
+	unsigned long iovp = SBA_IOVP(ioc, iova);
+	unsigned int pide = PDIR_INDEX(iovp);
+	unsigned int ridx = pide >> 3;	/* convert bit to byte address */
+	unsigned long *res_ptr = (unsigned long *) &((ioc)->res_map[ridx & ~RESMAP_IDX_MASK]);
+
+	int bits_not_wanted = size >> IOVP_SHIFT;
+	unsigned long m;
+
+	DBG_RES("%s( ,%x,%x) %x %x %p %lx\n",
+		__func__, (uint) iova, size,
+		bits_not_wanted, pide, res_ptr, *res_ptr);
+
+#ifdef SBA_COLLECT_STATS
+	ioc->used_pages -= bits_not_wanted;
+#endif
+
+	/* ranges of more than BITS_PER_LONG entries start word-aligned */
+	while (bits_not_wanted > BITS_PER_LONG) {
+		*res_ptr++ = 0UL;
+		bits_not_wanted -= BITS_PER_LONG;
+	}
+
+	/* 3-bits "bit" address plus 2 (or 3) bits for "byte" == bit in word */
+	m = RESMAP_MASK(bits_not_wanted) >> (pide & (BITS_PER_LONG - 1));
+	*res_ptr &= ~m;
+}
+
+
+/**
  * sba_alloc_range - find free bits and mark them in IO PDIR resource bitmap
  * @ioc: IO MMU structure which owns the pdir we are interested in.
  * @dev: device for which pages should be alloced
@@ -498,45 +537,6 @@ sba_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
 #endif
 
 	return (pide);
-}
-
-
-/**
- * sba_free_range - unmark bits in IO PDIR resource bitmap
- * @ioc: IO MMU structure which owns the pdir we are interested in.
- * @iova: IO virtual address which was previously allocated.
- * @size: number of bytes to create a mapping for
- *
- * clear bits in the ioc's resource map
- */
-static void
-sba_free_range(struct ioc *ioc, dma_addr_t iova, size_t size)
-{
-	unsigned long iovp = SBA_IOVP(ioc, iova);
-	unsigned int pide = PDIR_INDEX(iovp);
-	unsigned int ridx = pide >> 3;	/* convert bit to byte address */
-	unsigned long *res_ptr = (unsigned long *) &((ioc)->res_map[ridx & ~RESMAP_IDX_MASK]);
-
-	int bits_not_wanted = size >> IOVP_SHIFT;
-	unsigned long m;
-
-	DBG_RES("%s( ,%x,%x) %x %x %p %lx\n",
-		__func__, (uint) iova, size,
-		bits_not_wanted, pide, res_ptr, *res_ptr);
-
-#ifdef SBA_COLLECT_STATS
-	ioc->used_pages -= bits_not_wanted;
-#endif
-
-	/* ranges of more than BITS_PER_LONG entries start word-aligned */
-	while (bits_not_wanted > BITS_PER_LONG) {
-		*res_ptr++ = 0UL;
-		bits_not_wanted -= BITS_PER_LONG;
-	}
-
-	/* 3-bits "bit" address plus 2 (or 3) bits for "byte" == bit in word */
-	m = RESMAP_MASK(bits_not_wanted) >> (pide & (BITS_PER_LONG - 1));
-	*res_ptr &= ~m;
 }
 
 
