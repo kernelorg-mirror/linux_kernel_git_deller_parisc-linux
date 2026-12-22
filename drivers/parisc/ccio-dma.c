@@ -278,8 +278,8 @@ static int ioc_count;
 
 /*
 ** Don't worry about the 150% average search length on a miss.
-** If the search wraps around, and passes the res_hint, it will
-** cause the kernel to panic anyhow.
+** If the search wraps around, and passes the res_hint, the
+** allocation fails anyhow.
 */
 #define CCIO_SEARCH_LOOP(ioc, res_idx, mask, size)  \
 	for (; res_ptr < res_end; ++res_ptr) { \
@@ -324,7 +324,8 @@ static int ioc_count;
  * I/O Pdir...
  *
  * This function searches the resource map of the ioc to locate a range
- * of available pages for the requested size.
+ * of available pages for the requested size. Returns the pdir index, or -1
+ * if there is no room.
  */
 static int
 ccio_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
@@ -378,9 +379,8 @@ ccio_alloc_range(struct ioc *ioc, struct device *dev, size_t size)
 		       __FILE__,  __func__, pages_needed);
 	}
 
-	panic("%s: %s() I/O MMU is out of mapping resources.\n", __FILE__,
-	      __func__);
-	
+	return -1;
+
 resource_found:
 	
 	DBG_RES("%s() res_idx %d res_hint: %d\n",
@@ -708,12 +708,13 @@ ccio_dma_supported(struct device *dev, u64 mask)
  * @addr: The physical address of the DMA region.
  * @size: The length of the DMA region.
  * @direction: The direction of the DMA transaction (to/from device).
+ * @attrs: attributes
  *
  * This function implements the pci_map_single function.
  */
 static dma_addr_t 
 ccio_map_single(struct device *dev, phys_addr_t addr, size_t size,
-		enum dma_data_direction direction)
+		enum dma_data_direction direction, unsigned long attrs)
 {
 	int idx;
 	struct ioc *ioc;
@@ -743,6 +744,13 @@ ccio_map_single(struct device *dev, phys_addr_t addr, size_t size,
 #endif
 
 	idx = ccio_alloc_range(ioc, dev, size);
+	if (idx < 0) {
+		spin_unlock_irqrestore(&ioc->res_lock, flags);
+		if (!(attrs & DMA_ATTR_NO_WARN))
+			dev_err_ratelimited(dev, "out of IOVA space for %zu bytes\n",
+					    size);
+		return DMA_MAPPING_ERROR;
+	}
 	iovp = (dma_addr_t)MKIOVP(idx);
 
 	pdir_start = &(ioc->pdir_base[idx]);
@@ -780,7 +788,7 @@ ccio_map_phys(struct device *dev, phys_addr_t phys, size_t size,
 	if (unlikely(attrs & DMA_ATTR_MMIO))
 		return DMA_MAPPING_ERROR;
 
-	return ccio_map_single(dev, phys, size, direction);
+	return ccio_map_single(dev, phys, size, direction, attrs);
 }
 
 
@@ -856,7 +864,11 @@ ccio_alloc(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag,
 	if (ret) {
 		memset(ret, 0, size);
 		*dma_handle = ccio_map_single(dev, virt_to_phys(ret), size,
-					      DMA_BIDIRECTIONAL);
+					      DMA_BIDIRECTIONAL, attrs);
+		if (*dma_handle == DMA_MAPPING_ERROR) {
+			free_pages((unsigned long)ret, get_order(size));
+			return NULL;
+		}
 	}
 
 	return ret;
@@ -924,7 +936,9 @@ ccio_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 	if (nents == 1) {
 		sg_dma_address(sglist) = ccio_map_single(dev,
 				sg_phys(sglist), sglist->length,
-				direction);
+				direction, attrs);
+		if (sg_dma_address(sglist) == DMA_MAPPING_ERROR)
+			return -ENOMEM;
 		sg_dma_len(sglist) = sglist->length;
 		return 1;
 	}
@@ -950,6 +964,9 @@ ccio_map_sg(struct device *dev, struct scatterlist *sglist, int nents,
 					  ccio_alloc_range, ccio_free_range);
 	if (coalesced < 0) {
 		spin_unlock_irqrestore(&ioc->res_lock, flags);
+		if (!(attrs & DMA_ATTR_NO_WARN))
+			dev_err_ratelimited(dev, "out of IOVA space for %d sg entries\n",
+					    nents);
 		return coalesced;
 	}
 
